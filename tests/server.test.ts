@@ -125,6 +125,71 @@ describe("gsc-mcp server, safety invariants & analytics logic", () => {
     await server.close();
   });
 
+  it("uses server-side pagination without client sorting for default clicks desc queries and applies client sort for clicks asc", async () => {
+    const queryMock = vi.fn().mockResolvedValue({
+      data: {
+        rows: [
+          { keys: ["top-query"], clicks: 40, impressions: 400, ctr: 0.1, position: 2.5 },
+          { keys: ["low-query"], clicks: 2, impressions: 100, ctr: 0.02, position: 9.1 },
+        ],
+      },
+    });
+
+    const { client, server } = await connectTestClient({
+      searchanalytics: {
+        query: queryMock,
+      } as unknown as SearchConsoleClient["searchanalytics"],
+    });
+
+    const defaultRes = await client.callTool({
+      name: "gsc_search_analytics",
+      arguments: {
+        siteUrl: "sc-domain:example.com",
+        rowLimit: 10,
+        startRow: 50,
+      },
+    });
+
+    expect(defaultRes.isError).toBeFalsy();
+    expect(queryMock).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({
+        requestBody: expect.objectContaining({
+          startDate: "2026-10-26",
+          endDate: "2026-11-22",
+          rowLimit: 10,
+          startRow: 50,
+        }),
+      })
+    );
+    const defaultPayload = parseToolJson<{
+      clientSortTruncated?: boolean;
+      returnedRows: number;
+      rows: Array<{ query: string; clicks: number }>;
+    }>(defaultRes);
+    expect(defaultPayload.clientSortTruncated).toBeUndefined();
+    expect(defaultPayload.returnedRows).toBe(2);
+    expect(defaultPayload.rows.map((r) => r.query)).toEqual(["top-query", "low-query"]);
+
+    const ascRes = await client.callTool({
+      name: "gsc_search_analytics",
+      arguments: {
+        siteUrl: "sc-domain:example.com",
+        startDate: "2026-11-01",
+        endDate: "2026-11-22",
+        sortBy: "clicks",
+        sortOrder: "asc",
+        rowLimit: 2,
+      },
+    });
+    expect(ascRes.isError).toBeFalsy();
+    const ascPayload = parseToolJson<{ rows: Array<{ query: string; clicks: number }> }>(ascRes);
+    expect(ascPayload.rows.map((r) => r.query)).toEqual(["low-query", "top-query"]);
+
+    await client.close();
+    await server.close();
+  });
+
   it("genuinely sorts unsorted rows (including zero-click high-impression rows beyond 1000), applies filters, and honors dataState=all", async () => {
     // Google returns rows ordered by clicks desc, placing 0-click high-impression rows at the end.
     const fakeRows: SearchAnalyticsRow[] = [
@@ -388,6 +453,56 @@ describe("gsc-mcp server, safety invariants & analytics logic", () => {
       "tie-high-impr",
       "tie-low-impr",
     ]);
+
+    const prevTruncResult = comparePeriodRows({
+      currentRows: [
+        { keys: ["existing-query"], clicks: 20, impressions: 200, position: 4 },
+        { keys: ["appeared-above-cutoff"], clicks: 50, impressions: 800, position: 3 },
+      ],
+      previousRows: [{ keys: ["existing-query"], clicks: 15, impressions: 180, position: 5 }],
+      dimension: "query",
+      sortBy: "clicksDiff",
+      limit: 10,
+      currentTruncated: false,
+      previousTruncated: true,
+    });
+
+    expect(prevTruncResult.skippedDueToTruncationCount).toBe(1);
+    expect(prevTruncResult.comparedKeysCount).toBe(1);
+    expect(prevTruncResult.winners.map((w) => w.query)).toEqual(["existing-query"]);
+  });
+
+  it("ranks positionDiff with positive values as improvements, orders losers most-negative first, and excludes one-sided null positionDiff", () => {
+    const posResult = comparePeriodRows({
+      currentRows: [
+        { keys: ["improved-keyword"], clicks: 20, impressions: 300, position: 4 },
+        { keys: ["dropped-slightly"], clicks: 15, impressions: 250, position: 9 },
+        { keys: ["dropped-heavily"], clicks: 5, impressions: 200, position: 12 },
+        { keys: ["brand-new-keyword"], clicks: 10, impressions: 150, position: 5 },
+      ],
+      previousRows: [
+        { keys: ["improved-keyword"], clicks: 12, impressions: 280, position: 10 },
+        { keys: ["dropped-slightly"], clicks: 18, impressions: 260, position: 3 },
+        { keys: ["dropped-heavily"], clicks: 25, impressions: 220, position: 2 },
+      ],
+      dimension: "query",
+      sortBy: "positionDiff",
+      limit: 10,
+    });
+
+    expect(posResult.comparedKeysCount).toBe(4);
+    expect(posResult.winners).toEqual([
+      expect.objectContaining({
+        query: "improved-keyword",
+        currentPosition: 4,
+        previousPosition: 10,
+        positionDiff: 6,
+      }),
+    ]);
+    expect(posResult.losers.map((l) => ({ query: l.query, positionDiff: l.positionDiff }))).toEqual([
+      { query: "dropped-heavily", positionDiff: -10 },
+      { query: "dropped-slightly", positionDiff: -6 },
+    ]);
   });
 
   it("handles NaN, Infinity, -0, filter groups, and deterministic tie-breaking in helpers", () => {
@@ -517,9 +632,19 @@ describe("gsc-mcp server, safety invariants & analytics logic", () => {
   });
 
   it("returns isError=true instead of crashing when date validation or Google API fails", async () => {
+    const apiError = {
+      response: {
+        status: 403,
+        data: { error: { message: "User does not have sufficient permission for site." } },
+      },
+    };
+
     const { client, server } = await connectTestClient({
+      sites: {
+        list: vi.fn().mockRejectedValue(apiError),
+      } as unknown as SearchConsoleClient["sites"],
       searchanalytics: {
-        query: vi.fn(),
+        query: vi.fn().mockRejectedValue(apiError),
       } as unknown as SearchConsoleClient["searchanalytics"],
     });
 
@@ -535,6 +660,26 @@ describe("gsc-mcp server, safety invariants & analytics logic", () => {
     expect(badDateRes.isError).toBe(true);
     expect((badDateRes.content as Array<{ text: string }>)[0]?.text).toMatch(
       /Invalid calendar date "2026-02-31"/
+    );
+
+    const apiFailRes = await client.callTool({
+      name: "gsc_list_sites",
+      arguments: {},
+    });
+    expect(apiFailRes.isError).toBe(true);
+    expect((apiFailRes.content as Array<{ text: string }>)[0]?.text).toBe(
+      "Google Search Console API error (403): User does not have sufficient permission for site."
+    );
+
+    const analyticsFailRes = await client.callTool({
+      name: "gsc_search_analytics",
+      arguments: {
+        siteUrl: "sc-domain:example.com",
+      },
+    });
+    expect(analyticsFailRes.isError).toBe(true);
+    expect((analyticsFailRes.content as Array<{ text: string }>)[0]?.text).toBe(
+      "Google Search Console API error (403): User does not have sufficient permission for site."
     );
 
     await client.close();

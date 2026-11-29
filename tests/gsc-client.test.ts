@@ -67,6 +67,28 @@ describe("gsc-client", () => {
       expect(errSpy).toHaveBeenCalledTimes(1);
       expect(errSpy.mock.calls[0]?.[0]).toMatch(/chmod 600/);
     }
+
+    const secondKeyFile = path.join(dir, "service-account-2.json");
+    fs.writeFileSync(
+      secondKeyFile,
+      JSON.stringify({
+        type: "service_account",
+        client_email: "gsc-reader-2@your-project-id.iam.gserviceaccount.com",
+        private_key: "test-only-placeholder-key-2",
+      }),
+      { mode: 0o600 }
+    );
+    fs.chmodSync(secondKeyFile, 0o600);
+
+    const client3 = getSearchConsoleClient({ GSC_CREDENTIALS_PATH: secondKeyFile }, dir);
+    expect(client3).not.toBe(client1);
+    const jwtAuth3 = (
+      client3 as unknown as {
+        context: { _options: { auth: { email?: string; scopes?: string[] } } };
+      }
+    ).context._options.auth;
+    expect(jwtAuth3.email).toBe("gsc-reader-2@your-project-id.iam.gserviceaccount.com");
+    expect(jwtAuth3.scopes).toEqual(["https://www.googleapis.com/auth/webmasters.readonly"]);
   });
 
   it("resolves default, tilde-prefixed, and relative credential paths", () => {
@@ -126,6 +148,23 @@ describe("gsc-client", () => {
     expect(warn).toHaveBeenCalledTimes(1);
     expect(warn.mock.calls[0]?.[0]).toMatch(/chmod 600/);
 
+    // Group-only (0640) and world-only (0604) permissions must each trigger a warning (mode & 0o077)
+    const groupOnlyFile = path.join(dir, "group-readable.json");
+    fs.writeFileSync(groupOnlyFile, "{}", { mode: 0o640 });
+    fs.chmodSync(groupOnlyFile, 0o640);
+    const groupWarn = vi.fn();
+    validateCredentialsFile(groupOnlyFile, groupWarn, "darwin");
+    expect(groupWarn).toHaveBeenCalledTimes(1);
+    expect(groupWarn.mock.calls[0]?.[0]).toMatch(/permissions 640/);
+
+    const worldOnlyFile = path.join(dir, "world-readable.json");
+    fs.writeFileSync(worldOnlyFile, "{}", { mode: 0o604 });
+    fs.chmodSync(worldOnlyFile, 0o604);
+    const worldWarn = vi.fn();
+    validateCredentialsFile(worldOnlyFile, worldWarn, "darwin");
+    expect(worldWarn).toHaveBeenCalledTimes(1);
+    expect(worldWarn.mock.calls[0]?.[0]).toMatch(/permissions 604/);
+
     // Non-existent path at startup must not throw so `tools/list` still works pre-setup
     expect(() =>
       checkCredentialsPermissionsOnStartup(
@@ -146,6 +185,33 @@ describe("gsc-client", () => {
     const warn = vi.fn();
     validateCredentialsFile(keyFile, warn, "darwin");
     expect(warn).not.toHaveBeenCalled();
+  });
+
+  it("rejects credentials files owned by an unexpected non-root UID on POSIX while allowing root-owned files", () => {
+    if (typeof process.geteuid !== "function") {
+      return;
+    }
+
+    const dir = makeTempDir();
+    const keyFile = path.join(dir, "service-account.json");
+    fs.writeFileSync(keyFile, "{}", { mode: 0o600 });
+    fs.chmodSync(keyFile, 0o600);
+    const realStat = fs.lstatSync(keyFile);
+
+    vi.spyOn(process, "geteuid").mockReturnValue(1000);
+    const lstatSpy = vi.spyOn(fs, "lstatSync");
+
+    lstatSpy.mockReturnValueOnce(
+      Object.assign(Object.create(Object.getPrototypeOf(realStat)), realStat, { uid: 2000 })
+    );
+    expect(() => validateCredentialsFile(keyFile, vi.fn(), "darwin")).toThrow(
+      /owned by unexpected UID 2000/
+    );
+
+    lstatSpy.mockReturnValueOnce(
+      Object.assign(Object.create(Object.getPrototypeOf(realStat)), realStat, { uid: 0 })
+    );
+    expect(() => validateCredentialsFile(keyFile, vi.fn(), "darwin")).not.toThrow();
   });
 
   it("loads only service_account JSON objects and rejects arrays, invalid JSON, and external_account without leaking contents", () => {
@@ -210,6 +276,18 @@ describe("gsc-client", () => {
       expect(String(err)).toMatch(/missing required/);
       expect(String(err)).not.toContain("SUPER_SECRET_DO_NOT_LEAK");
     }
+
+    const blankPrivateKey = path.join(dir, "blank-private-key.json");
+    fs.writeFileSync(
+      blankPrivateKey,
+      JSON.stringify({
+        type: "service_account",
+        client_email: "gsc-reader@your-project-id.iam.gserviceaccount.com",
+        private_key: "   ",
+      }),
+      { mode: 0o600 }
+    );
+    expect(() => loadServiceAccountCredentials(blankPrivateKey)).toThrow(/missing required/);
   });
 
   it("formats structured Google API errors cleanly without leaking internals", () => {
