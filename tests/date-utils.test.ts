@@ -63,6 +63,29 @@ describe("date-utils", () => {
     });
   });
 
+  it("accepts explicit startDate and endDate including single-day ranges", () => {
+    expect(
+      resolveAnalyticsDateRange({
+        startDate: "2026-11-10",
+        endDate: "2026-11-10",
+        now: fixedNow,
+      })
+    ).toEqual({
+      startDate: "2026-11-10",
+      endDate: "2026-11-10",
+    });
+
+    expect(
+      resolveAnalyticsDateRange({
+        days: 1,
+        now: fixedNow,
+      })
+    ).toEqual({
+      startDate: "2026-11-22",
+      endDate: "2026-11-22",
+    });
+  });
+
   it("rejects analytics ranges where endDate precedes startDate", () => {
     expect(() =>
       resolveAnalyticsDateRange({
@@ -151,6 +174,34 @@ describe("date-utils", () => {
         now: fixedNow,
       })
     ).toThrow(/do not overlap/);
+
+    expect(() =>
+      resolveComparisonRanges({
+        currentStartDate: "2026-11-01",
+        currentEndDate: "2026-11-10",
+        previousStartDate: "2026-10-23",
+        previousEndDate: "2026-11-01",
+        now: fixedNow,
+      })
+    ).toThrow(/do not overlap/);
+
+    expect(() =>
+      resolveComparisonRanges({
+        currentStartDate: "2026-11-10",
+        currentEndDate: "2026-11-01",
+        now: fixedNow,
+      })
+    ).toThrow(/currentEndDate must be on or after currentStartDate/);
+
+    expect(() =>
+      resolveComparisonRanges({
+        currentStartDate: "2026-11-01",
+        currentEndDate: "2026-11-10",
+        previousStartDate: "2026-10-10",
+        previousEndDate: "2026-10-01",
+        now: fixedNow,
+      })
+    ).toThrow(/previousEndDate must be on or after previousStartDate/);
 
     expect(() =>
       resolveComparisonRanges({
