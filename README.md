@@ -1,3 +1,5 @@
+![gsc-mcp: read-only local MCP server for Google Search Console](assets/social-preview.png)
+
 # gsc-mcp
 
 Minimal, strictly **read-only** local [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server for **Google Search Console**, written in TypeScript (~1,200 lines across four files).
