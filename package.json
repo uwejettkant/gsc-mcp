@@ -44,7 +44,7 @@
     "check": "npm run typecheck && npm test && npm run build"
   },
   "dependencies": {
-    "@googleapis/searchconsole": "^11.0.1",
+    "@googleapis/searchconsole": "^11.1.0",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "zod": "^4.6.7"
   },
